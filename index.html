@@ -54,6 +54,12 @@
   #searchDropdown .dd-item.dd-sel span.text-red-500{color:#991b1b !important;background:#fee2e2;padding:0 5px;border-radius:4px}
   #searchDropdown .dd-item.dd-sel .dd-enter{display:inline-flex}
   #searchDropdown .dd-enter{display:none}
+
+  /* Botón «Terminal azul» de la ventana de cobro: igual que los otros tres */
+  #payBtnAzul{position:relative}
+  #payBtnAzul i{display:block;margin:0 auto 2px}
+  #payBtnAzul .kbd-key{position:absolute;top:4px;right:5px;font-size:.6rem;min-width:0;padding:.05em .35em}
+  @media (pointer:coarse){ #payBtnAzul .kbd-key{display:none} }
 </style>
 </head>
 <body class="bg-slate-100 overflow-hidden">
@@ -107,6 +113,8 @@
     <button id="ventasBtn" onclick="abrirVentasTurno()" title="Ventas del turno · devoluciones" class="hidden items-center justify-center gap-1.5 bg-white/15 hover:bg-white/25 active:bg-white/30 p-1.5 sm:px-2.5 sm:py-1.5 rounded-lg text-xs font-medium transition nav-btn min-h-[40px] sm:min-h-[36px] min-w-[40px] sm:min-w-[32px] max-sm:!hidden">
       <i class="fa-solid fa-receipt"></i><span class="hidden sm:inline">Ventas</span>
     </button>
+
+    <span id="cajaBadge" title="Número de esta máquina de cobro" class="hidden items-center bg-white text-indigo-700 px-2 py-1 rounded-lg text-xs font-black min-h-[32px] whitespace-nowrap"></span>
 
     <button id="shiftBtn" onclick="openShiftModal()" class="hidden items-center justify-center gap-1.5 bg-white/15 hover:bg-white/25 active:bg-white/30 p-1.5 sm:px-2.5 sm:py-1.5 rounded-lg text-xs font-medium transition nav-btn min-h-[40px] sm:min-h-[36px] min-w-[40px] sm:min-w-[32px]">
       <span id="shiftDot" class="shift-dot bg-gray-300"></span>
@@ -369,6 +377,10 @@
           class="flex items-center justify-between gap-1 bg-violet-600 hover:bg-violet-700 active:bg-violet-800 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white rounded-xl px-3 py-3 text-sm font-bold min-h-[52px] transition">
           <span><i class="fa-solid fa-layer-group mr-1.5"></i>Mixto</span><kbd class="kbd-key">F3</kbd>
         </button>
+        <button id="btnPayAzul" onclick="cobrar('azul')" disabled title="Cobro con tarjeta en la terminal azul (no se manda a Mercado Pago)"
+          class="col-span-2 flex items-center justify-between gap-1 bg-sky-500 hover:bg-sky-600 active:bg-sky-700 disabled:bg-slate-200 disabled:text-slate-400 disabled:cursor-not-allowed text-white rounded-xl px-3 py-3 text-sm font-bold min-h-[52px] transition">
+          <span><i class="fa-solid fa-credit-card mr-1.5"></i>Terminal azul</span><kbd class="kbd-key">F6</kbd>
+        </button>
       </div>
     </div>
     <div class="px-4 pb-4 mt-auto space-y-2">
@@ -402,7 +414,7 @@
           <i class="fa-solid fa-trash"></i>Vaciar venta <kbd class="kbd-key kbd-light">F8</kbd>
         </button>
       </div>
-      <p id="atajosCaja" class="text-[10px] text-center text-slate-400 pt-1">+/− cantidad · F1/F10 buscar · F7 checar precio · F4 efectivo · F2 tarjeta · F3 mixto · Enter confirma · F9 cajón</p>
+      <p id="atajosCaja" class="text-[10px] text-center text-slate-400 pt-1">+/− cantidad · F1/F10 buscar · F7 checar precio · F4 efectivo · F2 tarjeta · F6 terminal azul · F3 mixto · Enter confirma · F9 cajón</p>
     </div>
   </aside>
 
@@ -646,8 +658,11 @@
       <div class="flex flex-wrap items-center justify-between gap-2 mb-4">
         <h1 class="text-lg sm:text-xl font-black text-slate-800">Métricas del Negocio</h1>
         <div class="grid grid-cols-4 gap-1 w-full sm:w-auto sm:flex sm:flex-wrap sm:items-center">
-          <select id="metricsBranchFilter" onchange="loadMetrics(document.querySelector('.pbtn.on')?.dataset.period||'day')" class="col-span-4 border border-slate-300 rounded-lg px-2 py-1.5 text-xs bg-white text-slate-600 min-h-[40px] sm:min-h-[36px]">
+          <select id="metricsBranchFilter" onchange="loadMetrics(document.querySelector('.pbtn.on')?.dataset.period||'day')" class="col-span-2 border border-slate-300 rounded-lg px-2 py-1.5 text-xs bg-white text-slate-600 min-h-[40px] sm:min-h-[36px]">
             <option value="">Todas las sucursales</option>
+          </select>
+          <select id="metricsSellerFilter" onchange="loadMetrics(document.querySelector('.pbtn.on')?.dataset.period||'day')" class="col-span-2 border border-slate-300 rounded-lg px-2 py-1.5 text-xs bg-white text-slate-600 min-h-[40px] sm:min-h-[36px]">
+            <option value="">Todos los vendedores</option>
           </select>
           <button class="pbtn px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 bg-white text-slate-600 min-h-[40px] sm:min-h-[36px]" data-period="day" onclick="loadMetrics('day')">Hoy</button>
           <button class="pbtn px-3 py-1.5 rounded-lg text-xs font-semibold border border-slate-300 bg-white text-slate-600 min-h-[40px] sm:min-h-[36px]" data-period="week" onclick="loadMetrics('week')">Semana</button>
@@ -656,7 +671,7 @@
         </div>
       </div>
       <!-- KPIs -->
-      <div class="grid grid-cols-2 sm:grid-cols-3 xl:grid-cols-5 gap-2 sm:gap-3 mb-4">
+      <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 sm:gap-3 mb-4">
         <div class="bg-white rounded-xl p-3 sm:p-4 border border-slate-200 shadow-sm">
           <p class="text-[10px] sm:text-xs text-slate-400 mb-1">Total Vendido</p>
           <p id="kpiTotal" class="kpi-val text-indigo-600">…</p>
@@ -666,6 +681,11 @@
           <p class="text-[10px] sm:text-xs text-slate-400 mb-1">Efectivo en Caja</p>
           <p id="kpiCash" class="kpi-val text-emerald-600">…</p>
           <p class="text-[10px] sm:text-xs text-slate-400 mt-0.5">En efectivo</p>
+        </div>
+        <div class="bg-white rounded-xl p-3 sm:p-4 border border-slate-200 shadow-sm">
+          <p class="text-[10px] sm:text-xs text-slate-400 mb-1">Con tarjeta</p>
+          <p id="kpiCard" class="kpi-val text-blue-600">…</p>
+          <p id="kpiCardDetalle" class="text-[10px] sm:text-xs text-slate-400 mt-0.5">Terminales</p>
         </div>
         <div class="bg-white rounded-xl p-3 sm:p-4 border border-slate-200 shadow-sm">
           <p class="text-[10px] sm:text-xs text-slate-400 mb-1">Transacciones</p>
@@ -687,26 +707,14 @@
           <p id="kpiRecharges" class="kpi-val text-cyan-600">…</p>
           <p id="kpiRechargesCount" class="text-[10px] sm:text-xs text-slate-400 mt-0.5">0 vendidas</p>
         </div>
-        <div class="bg-white rounded-xl p-3 sm:p-4 border border-slate-200 shadow-sm">
-          <p class="text-[10px] sm:text-xs text-slate-400 mb-1">Costo de mercancía</p>
-          <p id="kpiCogs" class="kpi-val text-slate-600">…</p>
-          <p class="text-[10px] sm:text-xs text-slate-400 mt-0.5">Lo que costó lo vendido</p>
-        </div>
-        <div class="bg-white rounded-xl p-3 sm:p-4 border border-slate-200 shadow-sm">
-          <p class="text-[10px] sm:text-xs text-slate-400 mb-1">Utilidad bruta</p>
-          <p id="kpiGross" class="kpi-val text-teal-600">…</p>
-          <p id="kpiMarginPct" class="text-[10px] sm:text-xs text-slate-400 mt-0.5">Margen —</p>
-        </div>
+        
+        
         <div class="bg-white rounded-xl p-3 sm:p-4 border border-slate-200 shadow-sm">
           <p class="text-[10px] sm:text-xs text-slate-400 mb-1">Gastos / salidas</p>
           <p id="kpiExpenses" class="kpi-val text-red-500">…</p>
           <p id="kpiExpensesCount" class="text-[10px] sm:text-xs text-slate-400 mt-0.5">0 registros</p>
         </div>
-        <div class="bg-white rounded-xl p-3 sm:p-4 border-2 border-emerald-200 bg-emerald-50/40 shadow-sm">
-          <p class="text-[10px] sm:text-xs text-emerald-700/70 mb-1 font-semibold">Ganancia neta</p>
-          <p id="kpiNet" class="kpi-val text-emerald-700">…</p>
-          <p class="text-[10px] sm:text-xs text-emerald-700/60 mt-0.5">Utilidad − gastos</p>
-        </div>
+        
       </div>
       <!-- Charts -->
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 mb-3">
@@ -721,7 +729,7 @@
       </div>
       <div class="grid grid-cols-1 lg:grid-cols-2 gap-3 mb-3">
         <div class="bg-white rounded-xl p-3 sm:p-4 border border-slate-200 shadow-sm">
-          <p class="text-sm font-semibold text-slate-700 mb-3">Ingresos vs Gastos vs Ganancia</p>
+          <p class="text-sm font-semibold text-slate-700 mb-3">Ingresos vs Gastos</p>
           <div class="chart-wrap"><canvas id="chartProfit"></canvas></div>
         </div>
         <div class="bg-white rounded-xl p-3 sm:p-4 border border-slate-200 shadow-sm">
@@ -986,6 +994,9 @@
           <select id="histBranchFilter" onchange="loadHistory()" class="border border-slate-200 rounded-lg px-2 sm:px-3 py-2 text-xs focus:outline-none bg-white min-h-[36px]">
             <option value="">Todas las sucursales</option>
           </select>
+          <select id="histCajaFilter" onchange="loadHistory()" class="hidden border border-slate-200 rounded-lg px-2 sm:px-3 py-2 text-xs focus:outline-none bg-white min-h-[36px]">
+            <option value="">Todas las cajas</option>
+          </select>
           <select id="histSellerFilter" onchange="loadHistory()" class="border border-slate-200 rounded-lg px-2 sm:px-3 py-2 text-xs focus:outline-none bg-white min-h-[36px]">
             <option value="">Todos los vendedores</option>
           </select>
@@ -1035,6 +1046,14 @@
             class="w-40 border border-slate-200 rounded-lg px-3 py-2 text-sm font-bold min-h-[40px]">
         </div>
         <button onclick="guardarFondoCaja()" class="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg text-sm font-semibold min-h-[40px]">Guardar</button>
+        <div>
+          <label class="text-xs font-semibold text-slate-600 mb-1 block"><i class="fa-solid fa-desktop text-indigo-500 mr-1"></i>Número de cajas (máquinas de cobro)</label>
+          <div class="flex gap-2">
+            <input id="cfg_numCajas" type="number" inputmode="numeric" min="1" max="20" step="1" placeholder="1"
+              class="w-20 border border-slate-200 rounded-lg px-3 py-2 text-sm font-bold min-h-[40px]">
+            <button onclick="guardarNumCajas()" class="bg-indigo-600 hover:bg-indigo-700 text-white px-4 py-2 rounded-lg text-sm font-semibold min-h-[40px]">Guardar</button>
+          </div>
+        </div>
         <div class="ml-auto">
           <label class="text-xs font-semibold text-slate-600 mb-1 block"><i class="fa-solid fa-clock text-indigo-500 mr-1"></i>Zona horaria del negocio</label>
           <select id="shiftTz" onchange="cambiarZonaHoraria(this)" class="border border-slate-200 rounded-lg px-2 py-2 text-xs bg-white min-h-[40px] max-w-[240px]"></select>
@@ -1045,6 +1064,9 @@
       <div class="flex flex-wrap gap-2 mb-3">
         <select id="shiftSellerFilter" onchange="renderShiftsTable()" class="border border-slate-200 rounded-lg px-3 py-2 text-xs bg-white min-h-[36px]">
           <option value="">Todos los vendedores</option>
+        </select>
+        <select id="shiftCajaFilter" onchange="renderShiftsTable()" class="hidden border border-slate-200 rounded-lg px-3 py-2 text-xs bg-white min-h-[36px]">
+          <option value="">Todas las cajas</option>
         </select>
         <select id="shiftStatusFilter" onchange="renderShiftsTable()" class="border border-slate-200 rounded-lg px-3 py-2 text-xs bg-white min-h-[36px]">
           <option value="">Todos los estados</option>
@@ -1273,6 +1295,26 @@
           <i class="fa-solid fa-plus"></i><span class="hidden sm:inline">Agregar compañía</span>
         </button>
       </div>
+      <!-- Saldo con el proveedor de recargas -->
+      <div class="bg-white rounded-xl border-2 border-violet-200 shadow-sm p-4 mb-4">
+        <div class="flex flex-wrap items-center justify-between gap-3">
+          <div class="min-w-0">
+            <p class="text-xs font-bold text-slate-500 uppercase tracking-wide"><i class="fa-solid fa-wallet text-violet-500 mr-1"></i>Saldo de recargas</p>
+            <p id="recSaldoMonto" class="text-xl font-black num text-slate-400">—</p>
+            <p id="recSaldoNota" class="text-[11px] text-slate-500"></p>
+          </div>
+          <div class="flex flex-wrap gap-2">
+            <button onclick="abrirSaldoRecargas('abono')" class="bg-violet-600 hover:bg-violet-700 text-white px-4 py-2 rounded-lg text-sm font-semibold min-h-[40px]"><i class="fa-solid fa-plus mr-1"></i>Agregar saldo</button>
+            <button id="recSaldoAjustar" onclick="abrirSaldoRecargas('ajuste')" class="hidden bg-white border border-slate-300 hover:bg-slate-50 text-slate-700 px-4 py-2 rounded-lg text-sm font-semibold min-h-[40px]"><i class="fa-solid fa-sliders mr-1"></i>Ajustar</button>
+          </div>
+        </div>
+        <p class="text-[11px] text-slate-400 mt-2">Cada recarga vendida descuenta solo su monto (una de $100 descuenta $100). El cargo de $1–2 que cobra tu proveedor por transacción no se descuenta: de vez en cuando usa <b>Ajustar</b> para dejarlo igual que el saldo de tu proveedor. Sin saldo suficiente, la caja no deja agregar la recarga.</p>
+        <details class="mt-2">
+          <summary class="cursor-pointer select-none text-xs font-semibold text-violet-700 py-1">Ver movimientos</summary>
+          <div id="recMovs" class="divide-y divide-slate-100 max-h-80 overflow-y-auto"></div>
+          <button id="recSaldoApagar" onclick="apagarSaldoRecargas()" class="hidden text-[11px] text-slate-400 hover:text-red-500 mt-2">Dejar de llevar el saldo</button>
+        </details>
+      </div>
       <p class="text-xs text-slate-400 mb-3">Configura las compañías disponibles y el % de comisión que gana la tienda por cada recarga. La comisión se calcula sobre el monto y se muestra en Métricas.</p>
       <div class="bg-white rounded-xl border border-slate-200 shadow-sm overflow-hidden mb-4">
         <div class="table-scroll">
@@ -1416,7 +1458,7 @@
       <span id="payFeeAmt" class="font-black">+$0.00</span>
     </div>
     <!-- Method -->
-    <div class="grid grid-cols-3 gap-2 mb-4">
+    <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 mb-4">
       <button id="payBtnCash" onclick="selectPayMethod('cash')"
         class="relative border-2 border-emerald-500 bg-emerald-50 text-emerald-700 py-2.5 rounded-xl font-semibold text-xs sm:text-sm min-h-[58px]">
         <i class="fa-solid fa-money-bill-wave text-lg block mb-0.5"></i>Efectivo
@@ -1429,6 +1471,13 @@
         class="relative border-2 border-slate-200 bg-slate-50 text-slate-500 py-2.5 rounded-xl font-semibold text-xs sm:text-sm min-h-[58px]">
         <i class="fa-solid fa-layer-group text-lg block mb-0.5"></i>Mixto
        <span class="kbd-key kbd-light ml-0.5">F3</span></button>
+      <button id="payBtnAzul" onclick="selectPayMethod('azul')"
+        class="relative border-2 border-slate-200 bg-slate-50 text-slate-500 py-2.5 rounded-xl font-semibold text-xs sm:text-sm min-h-[58px]">
+        <i class="fa-solid fa-credit-card text-lg block mb-0.5 text-sky-500"></i>Terminal azul
+       <span class="kbd-key kbd-light ml-0.5">F6</span></button>
+    </div>
+    <div id="azulArea" class="hidden mb-4 bg-sky-50 border border-sky-200 text-sky-900 text-sm rounded-xl px-3 py-2.5">
+      <i class="fa-solid fa-circle-info mr-1"></i>Cobra el total en la <b>terminal azul</b>. Cuando salga aprobado, confirma aquí: la venta queda registrada como «Terminal azul».
     </div>
     <!-- Tipo de tarjeta (solo con terminal Mercado Pago): cada uno con su comisión -->
     <div id="cardTypeArea" class="hidden mb-4">
@@ -2004,6 +2053,12 @@
     <div id="shiftForcedMsg" class="hidden bg-amber-50 border border-amber-200 text-amber-800 text-sm rounded-xl px-3 py-2.5 mb-3">
       <i class="fa-solid fa-hand-holding-dollar mr-1"></i><b>Antes de cobrar</b> cuenta el dinero que hay en la caja.
     </div>
+    <!-- ¿En qué máquina está cobrando? (solo si el negocio tiene varias cajas) -->
+    <div id="shiftCajaArea" class="hidden mb-3 bg-indigo-50 border border-indigo-200 rounded-xl p-3">
+      <p class="text-sm font-bold text-indigo-900 mb-2"><i class="fa-solid fa-desktop text-indigo-500 mr-1.5"></i>¿En qué máquina estás cobrando?</p>
+      <div id="shiftCajaBtns" class="grid grid-cols-3 sm:grid-cols-4 gap-1.5"></div>
+      <p id="shiftCajaHint" class="text-[11px] text-indigo-700/80 mt-1.5"></p>
+    </div>
     <!-- Abrir turno: conteo inicial -->
     <div id="shiftOpenArea">
       <p class="text-sm text-slate-500 mb-3">Cuenta el dinero que hay <b>ahora</b> en la caja y escribe el total. Si recibes la caja de otro turno, cuenta lo que te dejaron.</p>
@@ -2295,6 +2350,13 @@
       <button onclick="hideHardwareModal()" class="text-slate-400 hover:text-slate-600 p-1 min-w-[36px] min-h-[36px] flex items-center justify-center"><i class="fa-solid fa-xmark text-xl"></i></button>
     </div>
     <div class="space-y-3">
+      <div id="hwCajaRow" class="hidden hw-row">
+        <div class="min-w-0">
+          <p class="text-sm font-semibold text-slate-700"><i class="fa-solid fa-desktop text-indigo-500 mr-1"></i>Esta computadora es la</p>
+          <p id="hwCajaNota" class="text-xs text-slate-400 mt-0.5"></p>
+        </div>
+        <select id="hwCajaSel" onchange="cambiarCajaEquipo(this.value)" class="shrink-0 border border-slate-200 rounded-lg px-2 py-2 text-sm font-bold bg-white min-h-[40px]"></select>
+      </div>
       <div class="hw-row">
         <div class="min-w-0">
           <p class="text-sm font-semibold text-slate-700"><i class="fa-solid fa-print text-indigo-500 mr-1"></i>Impresora de tickets</p>
@@ -2496,6 +2558,26 @@
 </div>6
 
 <!-- CARRIER FORM -->
+<div id="recSaldoModal" class="hidden fixed inset-0 z-[70] flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm p-0 sm:p-4">
+  <div class="bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl p-5 sm:p-6 w-full sm:max-w-sm sheet overflow-y-auto">
+    <div class="flex items-center justify-between mb-3">
+      <h3 class="font-bold text-slate-800 text-lg"><i class="fa-solid fa-wallet text-violet-500 mr-1.5"></i><span id="recSaldoTitulo">Saldo de recargas</span></h3>
+      <button onclick="hideRecSaldoModal()" aria-label="Cerrar" class="text-slate-400 hover:text-slate-600 p-1 min-w-[36px] min-h-[36px] flex items-center justify-center"><i class="fa-solid fa-xmark text-xl"></i></button>
+    </div>
+    <p id="recSaldoAyuda" class="text-sm text-slate-500 mb-3"></p>
+    <label id="recSaldoLbl" class="text-xs font-semibold text-slate-500 mb-1 block">Monto</label>
+    <input id="recSaldoInput" type="number" inputmode="decimal" min="0" step="1" placeholder="0.00" onkeydown="if(event.key==='Enter')guardarSaldoRecargas()"
+      class="w-full border border-slate-200 rounded-xl px-4 py-3 text-lg font-bold focus:outline-none focus:ring-2 focus:ring-violet-500 min-h-[52px] mb-3">
+    <label class="text-xs font-semibold text-slate-500 mb-1 block">Nota (opcional)</label>
+    <input id="recSaldoNotaInput" type="text" maxlength="120" placeholder="Ej: compra de saldo con el proveedor"
+      class="w-full border border-slate-200 rounded-xl px-4 py-3 text-sm focus:outline-none focus:ring-2 focus:ring-violet-500 min-h-[48px] mb-4">
+    <div class="flex gap-3">
+      <button onclick="hideRecSaldoModal()" class="flex-1 bg-slate-100 hover:bg-slate-200 text-slate-700 py-3 rounded-xl font-semibold text-sm min-h-[48px]">Cancelar</button>
+      <button onclick="guardarSaldoRecargas()" class="flex-1 bg-violet-600 hover:bg-violet-700 text-white py-3 rounded-xl font-bold text-sm min-h-[48px]">Guardar</button>
+    </div>
+  </div>
+</div>
+
 <div id="carrierModal" class="hidden fixed inset-0 z-[65] flex items-end sm:items-center justify-center bg-black/60 backdrop-blur-sm p-0 sm:p-4">
   <div class="bg-white rounded-t-2xl sm:rounded-2xl shadow-2xl p-5 sm:p-6 w-full sm:max-w-sm">
     <div class="flex items-center justify-between mb-5">
@@ -2601,6 +2683,7 @@
       <h3 class="font-bold text-slate-800 text-lg"><i class="fa-solid fa-mobile-screen-button text-violet-500 mr-1.5"></i>Recarga celular</h3>
       <button onclick="hideRechargeModal()" class="text-slate-400 hover:text-slate-600 p-1 min-w-[36px] min-h-[36px] flex items-center justify-center"><i class="fa-solid fa-xmark text-xl"></i></button>
     </div>
+    <div id="rechargeSaldoLine" class="hidden text-xs font-semibold rounded-lg px-3 py-2 mb-4"></div>
     <p class="text-xs font-semibold text-slate-500 mb-2">Compañía</p>
     <div id="rechargeCarrierChips" class="flex flex-wrap gap-2 mb-4"></div>
 
@@ -2723,10 +2806,10 @@
 <!-- ▌TICKET PARA IMPRIMIR ▐ — solo se ve al imprimir desde el navegador -->
 <div id="ticketPrint" aria-hidden="true"></div>
 
-<script src="app.js?v=20261117a"></script>
-<script src="mp-point.js?v=20261117a"></script>
-<script src="importar-excel.js?v=20261117a"></script>
-<script src="promos.js?v=20261117a"></script>
-<script src="devoluciones.js?v=20261117a"></script>
+<script src="app.js?v=20261202a"></script>
+<script src="mp-point.js?v=20261202a"></script>
+<script src="importar-excel.js?v=20261202a"></script>
+<script src="promos.js?v=20261202a"></script>
+<script src="devoluciones.js?v=20261202a"></script>
 </body>
 </html>

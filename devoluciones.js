@@ -32,6 +32,7 @@ const fechaVenta = s => {
   return d ? fmtHoraNegocio(d, { day: '2-digit', month: 'short', hour: '2-digit', minute: '2-digit' }) : '';
 };
 const metodoVenta = s => (s.total || 0) < 0 && !(s.items || []).some(i => !i.isCredit) ? '↩️ Devolución'
+  : s.terminal === 'azul' ? '🔵 Terminal azul'
   : s.payMethod === 'card' ? (s.tipoTarjeta === 'vales' ? '🎫 Vales' : '💳 Tarjeta')
   : s.payMethod === 'mixed' ? '🔀 Mixto' : '💵 Efectivo';
 

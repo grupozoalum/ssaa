@@ -160,7 +160,8 @@ const COLS_DEL_NEGOCIO = new Set([
   'customers','counters','contratos','accessRequests',
   'aperturasCajon',  // bitácora: quién abrió el cajón sin venta y cuándo
   'promos',          // promociones / paquetes (ej. caguamas 2x60)
-  'config'           // ajustes del negocio que decide el dueño (config/permisos)
+  'config',          // ajustes del negocio que decide el dueño (config/permisos, recargas, contadores)
+  'rechargeMoves'    // movimientos del saldo de recargas (cargas, ajustes, ventas)
 ]);
 
 const db = {
@@ -809,10 +810,128 @@ function subscribeCarriers(){
     if(g('admin-recharges') && !g('admin-recharges').classList.contains('hidden')) renderCarriersTable();
   }, err=>console.warn('Carriers snapshot error:', err));
 }
+/* ════════════════════════════════════
+   SALDO DE RECARGAS
+   El dueño carga a mano el saldo que tiene con su proveedor de recargas
+   (Admin → Recargas). Cada recarga vendida descuenta SOLO su monto: una de
+   $100 descuenta $100. El cargo de $1–2 que el proveedor cobra por cada
+   transacción no se descuenta aquí; el dueño lo corrige con «Ajustar»
+   cuando compara contra el saldo real de su proveedor.
+════════════════════════════════════ */
+S.recargasSaldo = null;          // config/recargas → {saldo, activo}
+S.saldoRecUnsub = null;
+const SALDO_REC_BAJO = 200;      // aviso en amarillo por debajo de esto
+function subscribeSaldoRecargas(){
+  if(S.saldoRecUnsub || !TENANT) return;
+  S.saldoRecUnsub = db.collection('config').doc('recargas').onSnapshot(snap=>{
+    S.recargasSaldo = snap.exists ? (snap.data()||{}) : null;
+    pintarSaldoRecargas();
+  }, err=>{ console.warn('Saldo de recargas:', err.code||err.message); S.saldoRecUnsub = null; });
+}
+const saldoRecargasActivo = () => !!(S.recargasSaldo && S.recargasSaldo.activo);
+const montoRecargas = items => redondear2((items||[]).reduce((a,i)=>a + (i && i.isRecharge ? (Number(i.subtotal)||0) : 0), 0));
+/* Saldo que queda de verdad: lo de la nube − ventas que aún no suben − lo que ya va en el carrito */
+function saldoRecargasDisponible(conCarrito=true){
+  if(!saldoRecargasActivo()) return null;
+  const pend = loadOutbox().reduce((a,x)=>a + ((x.type==='sale' && !x.sideDone && x.recargaDelta) ? Number(x.recargaDelta)||0 : 0), 0);
+  return redondear2((Number(S.recargasSaldo.saldo)||0) + pend - (conCarrito ? montoRecargas(S.cart) : 0));
+}
+function pintarSaldoRecargas(){
+  const activo = saldoRecargasActivo();
+  const disp = activo ? saldoRecargasDisponible(false) : null;
+  const color = disp == null ? 'text-slate-400' : disp <= 0 ? 'text-red-600' : disp < SALDO_REC_BAJO ? 'text-amber-600' : 'text-violet-700';
+  const m = g('recSaldoMonto');
+  if(m){
+    m.textContent = activo ? fmt(disp) : 'Sin configurar';
+    m.className = (activo ? 'text-3xl' : 'text-xl') + ' font-black num ' + color;
+    g('recSaldoNota').textContent = !activo ? 'Toca «Agregar saldo» y escribe el saldo que tienes con tu proveedor.'
+      : disp <= 0 ? 'Sin saldo: las recargas están bloqueadas en la caja.'
+      : disp < SALDO_REC_BAJO ? 'Saldo bajo: carga más pronto.' : 'Se descuenta solo con cada recarga vendida.';
+    g('recSaldoAjustar').classList.toggle('hidden', !activo);
+    g('recSaldoApagar').classList.toggle('hidden', !activo);
+  }
+  const line = g('rechargeSaldoLine');
+  if(line){
+    line.classList.toggle('hidden', !activo);
+    if(activo){
+      const d = saldoRecargasDisponible(true);
+      line.innerHTML = '<i class="fa-solid fa-wallet mr-1"></i>Saldo de recargas: <b>' + fmt(d) + '</b>' + (d <= 0 ? ' · sin saldo' : d < SALDO_REC_BAJO ? ' · saldo bajo' : '');
+      line.className = 'text-xs font-semibold rounded-lg px-3 py-2 mb-4 ' + (d <= 0 ? 'bg-red-50 text-red-700' : d < SALDO_REC_BAJO ? 'bg-amber-50 text-amber-800' : 'bg-violet-50 text-violet-700');
+    }
+  }
+}
+/* Admin: agregar saldo (suma) o ajustar (deja el saldo exacto) */
+let _recSaldoModo = 'abono';
+function abrirSaldoRecargas(modo){
+  if(!S.isAdmin) return;
+  _recSaldoModo = modo === 'ajuste' ? 'ajuste' : 'abono';
+  const aj = _recSaldoModo === 'ajuste';
+  g('recSaldoTitulo').textContent = aj ? 'Ajustar saldo de recargas' : 'Agregar saldo de recargas';
+  g('recSaldoAyuda').textContent = aj
+    ? 'Escribe el saldo EXACTO que te muestra tu proveedor. Así se corrigen los cargos de $1–2 por transacción.'
+    : 'Escribe cuánto saldo compraste o cargaste con tu proveedor. Se suma al saldo actual.';
+  g('recSaldoLbl').textContent = aj ? 'Saldo real' : 'Monto a agregar';
+  g('recSaldoInput').value = aj && saldoRecargasActivo() ? (Number(S.recargasSaldo.saldo)||0) : '';
+  g('recSaldoNotaInput').value = '';
+  g('recSaldoModal').classList.remove('hidden');
+  setTimeout(()=>{ g('recSaldoInput').focus(); g('recSaldoInput').select?.(); }, 80);
+}
+function hideRecSaldoModal(){ g('recSaldoModal').classList.add('hidden'); }
+async function guardarSaldoRecargas(){
+  if(!S.isAdmin) return;
+  const v = redondear2(parseFloat(g('recSaldoInput').value));
+  const nota = g('recSaldoNotaInput').value.trim().slice(0,120);
+  const aj = _recSaldoModo === 'ajuste';
+  if(!Number.isFinite(v) || (aj ? v < 0 : v <= 0)){ showToast(aj ? 'Escribe el saldo real (0 o más)' : 'Escribe un monto mayor a 0','warning'); return; }
+  if(!isOnline()){ showToast('Necesitas internet para cambiar el saldo de recargas','warning'); return; }
+  const cfgRef = db.collection('config').doc('recargas');
+  const movRef = db.collection('rechargeMoves').doc();
+  const por = nombreCajeroActual() || S.user?.email || '';
+  try{
+    await dbRoot.runTransaction(async tx=>{
+      const snap = await tx.get(cfgRef);
+      const antes = snap.exists && snap.data().activo ? (Number(snap.data().saldo)||0) : 0;
+      const nuevo = aj ? v : redondear2(antes + v);
+      tx.set(cfgRef, {saldo:nuevo, activo:true, actualizadoAt:FS.FieldValue.serverTimestamp(), actualizadoPor:por}, {merge:true});
+      tx.set(movRef, {tipo: aj ? 'ajuste' : 'abono', monto: redondear2(nuevo - antes), saldoNuevo:nuevo, nota, por,
+                      ts: FS.Timestamp.fromDate(ahoraSeguro())});
+    });
+    hideRecSaldoModal();
+    showToast(aj ? 'Saldo ajustado ✅' : 'Saldo agregado ✅','success');
+    cargarMovsRecargas();
+  }catch(e){ showToast('Error: '+e.message,'error'); }
+}
+async function apagarSaldoRecargas(){
+  if(!S.isAdmin) return;
+  const ok = await confirmAction({title:'¿Dejar de llevar el saldo?', msg:'Las recargas ya no se descontarán ni se bloquearán por falta de saldo. Puedes volver a activarlo con «Agregar saldo».', okLabel:'Desactivar', icon:'💳'});
+  if(!ok) return;
+  try{ await db.collection('config').doc('recargas').set({activo:false}, {merge:true}); showToast('Control de saldo desactivado','success'); }
+  catch(e){ showToast('Error: '+e.message,'error'); }
+}
+async function cargarMovsRecargas(){
+  const box = g('recMovs'); if(!box || !S.isAdmin) return;
+  box.innerHTML = '<p class="text-xs text-slate-400 py-3 text-center"><i class="fa-solid fa-spinner fa-spin mr-1"></i>Cargando…</p>';
+  try{
+    const snap = await db.collection('rechargeMoves').orderBy('ts','desc').limit(40).get();
+    const TIPO = {venta:'Recarga vendida', abono:'Carga de saldo', ajuste:'Ajuste', anulada:'Venta anulada (regresa)'};
+    if(snap.empty){ box.innerHTML = '<p class="text-xs text-slate-400 py-3 text-center">Sin movimientos todavía</p>'; return; }
+    box.innerHTML = snap.docs.map(d=>{
+      const m = d.data(), monto = Number(m.monto)||0;
+      const f = m.ts?.toDate?.() ? fmtHoraNegocio(m.ts.toDate(),{day:'2-digit',month:'short',hour:'2-digit',minute:'2-digit'}) : '';
+      return `<div class="flex items-start justify-between gap-3 py-2 text-xs">
+        <div class="min-w-0"><p class="font-semibold text-slate-700">${TIPO[m.tipo]||esc(m.tipo||'')}${m.detalle?` · <span class="font-normal text-slate-500">${esc(m.detalle)}</span>`:''}</p>
+        <p class="text-slate-400">${f}${m.por?' · '+esc(m.por):''}${m.caja?' · Caja '+m.caja:''}${m.nota?' · '+esc(m.nota):''}</p></div>
+        <div class="text-right shrink-0"><p class="font-bold num ${monto<0?'text-red-500':'text-emerald-600'}">${monto>0?'+':''}${fmt(monto)}</p>
+        ${m.saldoNuevo!=null?`<p class="text-slate-400 num">queda ${fmt(m.saldoNuevo)}</p>`:''}</div></div>`;
+    }).join('');
+  }catch(e){ box.innerHTML = '<p class="text-xs text-red-400 py-3 text-center">Error: '+esc(e.message)+'</p>'; }
+}
+
 function openRechargeModal(){
   S.rechargeSel = {carrierId:null, carrierName:'', commissionPct:0, amount:0};
   g('rechargePhone').value=''; g('rechargeCustomAmount').value='';
   g('rechargeCommissionLine').classList.add('hidden');
+  pintarSaldoRecargas();
   renderCarrierChips();
   renderAmountChips();
   g('rechargeModal').classList.remove('hidden');
@@ -863,6 +982,12 @@ function addRechargeToCart(){
   if(!S.rechargeSel.carrierId){ showToast('Selecciona una compañía','warning'); return; }
   if(!/^\d{10}$/.test(phone)){ showToast('Ingresa un número de celular válido (10 dígitos)','warning'); return; }
   if(!amount || amount<=0){ showToast('Selecciona o ingresa un monto','warning'); return; }
+  /* ¿Alcanza el saldo con el proveedor? */
+  const disp = saldoRecargasDisponible(true);
+  if(disp !== null && amount > disp + 0.001){
+    showToast('Saldo de recargas insuficiente: quedan '+fmt(Math.max(0,disp))+'. Pide al administrador que cargue saldo.','error');
+    beep('error'); pintarSaldoRecargas(); return;
+  }
   S.cart.push({
     barcode:'RECARGA-'+Date.now(), name:`Recarga ${S.rechargeSel.carrierName} $${amount} · ${phone}`,
     price:amount, quantity:1, subtotal:amount, isRecharge:true,
@@ -1113,6 +1238,7 @@ function arrancarDatosDelNegocio(){
   try{ subscribeCarriers(); }catch(e){ console.warn(e); }
   try{ if(typeof subscribePromos==='function') subscribePromos(); }catch(e){ console.warn(e); }
   try{ subscribePermisos(); }catch(e){ console.warn(e); }
+  try{ subscribeSaldoRecargas(); }catch(e){ console.warn(e); }
   try{ initTerminal(); }catch(e){ console.warn(e); }
   setTimeout(()=>{ try{ if(typeof reanudarCobroTerminal==='function') reanudarCobroTerminal(); }catch(e){ console.warn(e); } }, 0);
 }
@@ -1150,6 +1276,46 @@ function nombreNegocio(){
 }
 function nombreSucursal(){
   return S.userBranchName || '';
+}
+
+/* ── Cajas (máquinas de cobro) ──
+   El dueño dice cuántas máquinas tiene (Admin → Turnos). Al hacer su conteo,
+   el vendedor elige en cuál está cobrando; ese número queda en el turno, en
+   cada venta, en el ticket y en el corte. La computadora recuerda la última. */
+const cajaKey = () => 'posCaja_v1:' + (TENANT || '');
+function numCajas(){
+  const n = parseInt(S.permisos && S.permisos.numCajas, 10);
+  return Number.isFinite(n) && n >= 1 ? Math.min(n, 20) : 1;
+}
+const hayVariasCajas = () => numCajas() > 1;
+function cajaDeEquipo(){
+  try{ const v = parseInt(localStorage.getItem(cajaKey()), 10); return Number.isFinite(v) && v >= 1 ? v : null; }
+  catch(e){ return null; }
+}
+function guardarCajaEquipo(n){ try{ localStorage.setItem(cajaKey(), String(n)); }catch(e){} pintarCajaBadge(); }
+function cajaActual(){
+  return (S.currentShift && S.currentShift.caja) || cajaDeEquipo() || (hayVariasCajas() ? null : 1);
+}
+const etiquetaCaja = n => n ? 'Caja ' + n : '';
+function pintarCajaBadge(){
+  const b = g('cajaBadge'); if(!b) return;
+  const n = hayVariasCajas() ? cajaActual() : null;
+  b.textContent = n ? etiquetaCaja(n) : '';
+  b.classList.toggle('hidden', !n);
+  b.classList.toggle('flex', !!n);
+}
+
+/* ── Cobros con tarjeta: qué parte se cobró y en cuál terminal ── */
+const esTerminalAzul = s => !!s && s.terminal === 'azul';
+function montoTarjeta(s){
+  if(!s) return 0;
+  if(s.cardPortion != null) return Number(s.cardPortion) || 0;
+  return s.payMethod === 'card' ? (Number(s.total) || 0) : 0;
+}
+function etiquetaMetodo(s){
+  if(!s) return '';
+  if(esTerminalAzul(s)) return s.payMethod === 'mixed' ? 'Mixto (terminal azul)' : 'Terminal azul';
+  return s.payMethod === 'cash' ? 'Efectivo' : s.payMethod === 'card' ? 'Tarjeta' : 'Mixto';
 }
 function pieDeTicket(){
   return (NEGOCIO && NEGOCIO.configuracion && NEGOCIO.configuracion.ticket_pie)
@@ -1982,7 +2148,7 @@ const TICKET_EMPTY = `<div class="h-full min-h-[220px] flex flex-col items-cente
   <p class="font-bold text-slate-600">Escanea un producto</p>
   <p class="text-sm text-slate-400 mt-1 max-w-xs">Se agrega solo a la venta. También puedes escribir el nombre en el buscador.</p>
   <p class="hidden lg:flex flex-wrap justify-center gap-x-3 gap-y-1 mt-5 text-xs text-slate-400">
-    <span><kbd class="kbd-key kbd-light">F4</kbd> Efectivo</span><span><kbd class="kbd-key kbd-light">F2</kbd> Tarjeta</span>
+    <span><kbd class="kbd-key kbd-light">F4</kbd> Efectivo</span><span><kbd class="kbd-key kbd-light">F2</kbd> Tarjeta</span><span><kbd class="kbd-key kbd-light">F6</kbd> Terminal azul</span>
     <span><kbd class="kbd-key kbd-light">F3</kbd> Mixto</span><span><kbd class="kbd-key kbd-light">F1</kbd>/<kbd class="kbd-key kbd-light">F10</kbd> Buscar</span><span><kbd class="kbd-key kbd-light">F8</kbd> Vaciar</span>
   </p>
 </div>`;
@@ -2001,7 +2167,7 @@ function renderTicket(subtotal, discountAmt, total, count){
   if(discountAmt) g('sideDisc').textContent = '-' + fmt(discountAmt);
   g('barCount').textContent = S.cart.length ? art + (discountAmt ? ' · con descuento' : '') : 'Sin productos';
   g('barTotal').textContent = fmt(total);
-  ['btnPayCash','btnPayCard','btnPayMixed','payBubble'].forEach(id => { const b=g(id); if(b) b.disabled = !S.cart.length; });
+  ['btnPayCash','btnPayCard','btnPayAzul','btnPayMixed','payBubble'].forEach(id => { const b=g(id); if(b) b.disabled = !S.cart.length; });
   /* Resalta lo último que entró y lo deja a la vista */
   if(S.lastAdded){
     const row = list.querySelector(`[data-bc="${CSS.escape(S.lastAdded)}"]`);
@@ -3122,7 +3288,7 @@ function pintarCajonUI(){
   const b = g('btnCajon');
   if(b){ b.classList.toggle('hidden', c.modo==='off'); b.classList.toggle('flex', c.modo!=='off'); }
   const h = g('atajosCaja');
-  if(h) h.textContent = '+/− cantidad · F1/F10 buscar · F7 checar precio · F4 efectivo · F2 tarjeta · F3 mixto · Enter confirma' + (c.modo!=='off' ? ' · F9 cajón' : '');
+  if(h) h.textContent = '+/− cantidad · F1/F10 buscar · F7 checar precio · F4 efectivo · F2 tarjeta · F6 terminal azul · F3 mixto · Enter confirma' + (c.modo!=='off' ? ' · F9 cajón' : '');
 }
 if(serialSupported()){
   navigator.serial.addEventListener('disconnect', e=>{
@@ -3254,6 +3420,7 @@ function openHardwareModal(){
   g('hardwareModal').classList.remove('hidden');
   if(typeof pintarTerminalMP==='function') pintarTerminalMP();   // Mercado Pago Point
   pintarCajonUI();                                                // cajón de dinero
+  pintarCajaEquipo();                                             // número de caja de esta computadora
 }
 function hideHardwareModal(){ g('hardwareModal').classList.add('hidden'); }
 function updateHwRemoteLine(){
@@ -3650,7 +3817,7 @@ function enfocarCobro(metodo){
 }
 async function showPaymentModal(metodo){
   if(!S.cart.length) return;
-  metodo = ['cash','card','mixed'].includes(metodo) ? metodo : 'cash';
+  metodo = ['cash','card','mixed','azul'].includes(metodo) ? metodo : 'cash';
   /* Antes de cobrar: ¿todavía hay de todo lo que lleva el carrito? */
   if(!(await ensureCartStock())) return;
   if(!S.cart.length) return;
@@ -3726,7 +3893,7 @@ function selectTipoTarjeta(t){
 }
 function pintarTipoTarjeta(){
   const area = g('cardTypeArea'); if(!area) return;
-  const ver = hayTiposDeTarjeta() && (S.payMethod === 'card' || S.payMethod === 'mixed');
+  const ver = hayTiposDeTarjeta() && (S.payMethod === 'card' || S.payMethod === 'mixed' || S.payMethod === 'azul');
   area.classList.toggle('hidden', !ver);
   if(!ver) return;
   const on  = 'flex-1 border-2 border-blue-500 bg-blue-50 text-blue-700 py-2 rounded-xl font-semibold text-xs sm:text-sm min-h-[48px]';
@@ -3741,7 +3908,7 @@ function recalcTotalConComision() {
   const {total} = cartTotals();
   const pct = comisionActualPct();
   let fee = 0;
-  if (S.payMethod === 'card') {
+  if (S.payMethod === 'card' || S.payMethod === 'azul') {   // la terminal azul también es tarjeta
     fee = redondear2(total * pct / 100);
   } else if (S.payMethod === 'mixed') {
     const cardAmt = parseFloat(g('mixedCardInput').value) || 0;
@@ -3763,9 +3930,12 @@ function selectPayMethod(m){
   const inactive='border-2 border-slate-200 bg-slate-50 text-slate-500 py-2.5 rounded-xl font-semibold text-xs sm:text-sm min-h-[58px]';
   const cardActive='border-2 border-blue-500 bg-blue-50 text-blue-700 py-2.5 rounded-xl font-semibold text-xs sm:text-sm min-h-[58px]';
   const mixedActive='border-2 border-violet-500 bg-violet-50 text-violet-700 py-2.5 rounded-xl font-semibold text-xs sm:text-sm min-h-[58px]';
+  const azulActive='border-2 border-sky-500 bg-sky-100 text-sky-800 py-2.5 rounded-xl font-semibold text-xs sm:text-sm min-h-[58px]';
   g('payBtnCash').className=m==='cash'?active:inactive;
   g('payBtnCard').className=m==='card'?cardActive:inactive;
   g('payBtnMixed').className=m==='mixed'?mixedActive:inactive;
+  if(g('payBtnAzul')) g('payBtnAzul').className=m==='azul'?azulActive:inactive;
+  g('azulArea')?.classList.toggle('hidden', m!=='azul');
   g('cashArea').classList.toggle('hidden',m!=='cash');
   g('mixedArea').classList.toggle('hidden',m!=='mixed');
   recalcTotalConComision();
@@ -3835,7 +4005,10 @@ async function processPayment(){
   const pago = {
     subtotal, discountAmt,
     total: grandTotal, paid, cashPortion, cardPortion,
-    payMethod: S.payMethod,
+    /* Terminal azul = se cobró con tarjeta en la otra terminal (sin Mercado Pago):
+       cuenta como tarjeta en el corte y queda marcada para el historial. */
+    payMethod: S.payMethod==='azul' ? 'card' : S.payMethod,
+    terminal: S.payMethod==='azul' ? 'azul' : null,
     cart: S.cart.map(i=>({...i})),
     discount: S.discount ? {...S.discount} : null,
     /* Comisión cobrada por pagar con tarjeta (sale en el ticket y en el historial) */
@@ -3847,7 +4020,7 @@ async function processPayment(){
   };
 
   /* ── Mercado Pago Point: la parte con tarjeta se cobra en la terminal física ── */
-  if(cardPortion > 0 && typeof mpModuloActivo === 'function' && mpModuloActivo()){
+  if(cardPortion > 0 && pago.terminal !== 'azul' && typeof mpModuloActivo === 'function' && mpModuloActivo()){
     return iniciarCobroTerminal(pago);
   }
   return finalizarVenta(pago, {limpiarCarrito:true});
@@ -3888,6 +4061,7 @@ async function finalizarVenta(pago, opts={}){
       branchId:S.userBranchId||null,
       branchName:S.userBranchName||null,
       shiftId:S.currentShift?.id||null,
+      caja: cajaActual(),
       tsISO: now.toISOString(),
       date:localDateStr(now),
       year:partesTZ(now).y,
@@ -3896,8 +4070,12 @@ async function finalizarVenta(pago, opts={}){
       createdOffline: !isOnline(),
       ...(pago.mp ? {mp: pago.mp} : {}),   // ids de Mercado Pago para conciliar y devolver
       ...(pago.tipoTarjeta ? {tipoTarjeta: pago.tipoTarjeta} : {}),
+      ...(pago.terminal ? {terminal: pago.terminal} : {}),   // 'azul' = cobrado en la terminal azul (sin Mercado Pago)
       ...(pago.comision ? {comision: pago.comision, comisionPct: pago.comisionPct} : {}),
     };
+    /* Recargas: se descuenta su monto del saldo con el proveedor */
+    const recTotal = saldoRecargasActivo() ? montoRecargas(items) : 0;
+    if(recTotal) saleData.recargaDescontada = recTotal;
     /* ¿Lleva devoluciones? (devolución en efectivo o cambio) */
     const creditos = items.filter(i=>i.isCredit);
     if(creditos.length){
@@ -3914,7 +4092,9 @@ async function finalizarVenta(pago, opts={}){
       id: localId, type:'sale', tsISO: saleData.tsISO, tries:0,
       payload: saleData,
       stockDeltas,
+      ...(recTotal ? {recargaDelta: -recTotal} : {}),
       shiftUpdate: S.currentShift ? {shiftId:S.currentShift.id, cash:cashPortion, card:cardPortion, total,
+                                     ...(pago.terminal==='azul' ? {azul: cardPortion} : {}),
                                      ...(saleData.montoDevuelto ? {devol: saleData.montoDevuelto} : {})} : null,
       label: `Venta ${fmt(total)}`
     });
@@ -3923,6 +4103,7 @@ async function finalizarVenta(pago, opts={}){
     if(S.currentShift){
       S.currentShift.cashSales=(S.currentShift.cashSales||0)+cashPortion;
       S.currentShift.cardSales=(S.currentShift.cardSales||0)+cardPortion;
+      if(pago.terminal==='azul') S.currentShift.azulSales=(S.currentShift.azulSales||0)+cardPortion;
       S.currentShift.totalSales=(S.currentShift.totalSales||0)+total;
       S.currentShift.salesCount=(S.currentShift.salesCount||0)+1;
       if(saleData.montoDevuelto) S.currentShift.devoluciones=(S.currentShift.devoluciones||0)+saleData.montoDevuelto;
@@ -4006,7 +4187,8 @@ function ticketLines(sale){
   if(enc.sucursal) L.push({t:'center', k:'meta', text:sinLinks(enc.sucursal)});
   L.push({t:'center', k:'meta', text:fechaTicket(sale.tsISO)});
   const cajero = nombreCajero(sale);
-  if(cajero) L.push({t:'center', k:'meta', text:'Atendió: '+cajero});
+  const cajaTk = (sale.caja && hayVariasCajas()) ? etiquetaCaja(sale.caja) : '';
+  if(cajero || cajaTk) L.push({t:'center', k:'meta', text:[cajero ? 'Atendió: '+cajero : '', cajaTk].filter(Boolean).join(' · ')});
   if(sale.devolucion) L.push({t:'center', k:'tag', text: (sale.items||[]).some(i=>!i.isCredit) ? 'CAMBIO' : 'DEVOLUCIÓN'});
   L.push({t:'hr'});
   (sale.items||[]).forEach(it=>{
@@ -4323,7 +4505,7 @@ function switchTab(tab){
   if(tab==='shifts'){ loadShiftsAdmin(); pintarPermisosUI(); pintarZonaHoraria(); }
   if(tab==='hardware') updatePrinterUI();
   if(tab==='branches') renderBranches();
-  if(tab==='recharges') renderCarriersTable();
+  if(tab==='recharges'){ renderCarriersTable(); pintarSaldoRecargas(); cargarMovsRecargas(); }
   if(tab==='promos' && typeof renderPromosTable==='function') renderPromosTable();
   if(tab==='contract') cargarMiContrato();
 }
@@ -4464,8 +4646,11 @@ async function loadMetrics(period){
     const snap=await db.collection('sales').where('timestamp','>=',FS.Timestamp.fromDate(starts[period])).get();
     const allSales=snap.docs.map(d=>({id:d.id,...d.data()}));
     const branchFilter = g('metricsBranchFilter')?.value || '';
+    const sellerFilter = g('metricsSellerFilter')?.value || '';
+    if(!S._usuariosFiltro) llenarFiltrosVendedor();
     let sales=allSales.filter(x=>!x.voided);
     if(branchFilter) sales=sales.filter(x=>x.branchId===branchFilter);
+    if(sellerFilter) sales=sales.filter(x=>x.sellerId===sellerFilter);
     const tot=sales.reduce((s,x)=>s+(x.total||0),0);
     const cash=sales.reduce((s,x)=>s+(x.cashPortion!=null?x.cashPortion:(x.payMethod==='cash'?(x.total||0):0)),0);
     const discounts=sales.reduce((s,x)=>s+(x.discountAmt||0),0);
@@ -4486,25 +4671,22 @@ async function loadMetrics(period){
       const esnap=await db.collection('expenses').where('date','>=',startStr).get();
       expenses=esnap.docs.map(d=>({id:d.id,...d.data()}));
       if(branchFilter) expenses=expenses.filter(x=>!x.branchId||x.branchId===branchFilter);
+      if(sellerFilter) expenses=expenses.filter(x=>x.userId===sellerFilter);
     }catch(err){ console.warn('Gastos:', err.message); }
-    const cogs=sales.reduce((s,x)=>s+(x.cost!=null?x.cost:sumItemsCost(x.items)),0);
-    const gross=tot-cogs;
     const expTotal=expenses.reduce((s,x)=>s+(x.amount||0),0);
-    g('kpiCogs').textContent=fmt(cogs);
-    g('kpiGross').textContent=fmt(gross);
-    g('kpiMarginPct').textContent='Margen '+(tot?((gross/tot)*100).toFixed(1):'0')+'%';
     g('kpiExpenses').textContent=fmt(expTotal);
     g('kpiExpensesCount').textContent=`${expenses.length} registro${expenses.length!==1?'s':''}`;
-    const net=gross-expTotal;
-    g('kpiNet').textContent=fmt(net);
-    g('kpiNet').className='kpi-val '+(net>=0?'text-emerald-700':'text-red-600');
+    /* Cobros con tarjeta, separados por terminal */
+    let cardMP=0, cardAzul=0;
+    sales.forEach(x=>{ const c=montoTarjeta(x); if(esTerminalAzul(x)) cardAzul+=c; else cardMP+=c; });
+    g('kpiCard').textContent=fmt(cardMP+cardAzul);
+    g('kpiCardDetalle').textContent = cardAzul ? `Terminal ${fmt(cardMP)} · Azul ${fmt(cardAzul)}` : 'Terminales';
 
     const diaDe=s=>s.timestamp?.toDate?.() ? localDateStr(s.timestamp.toDate()) : s.date;   // día en la zona del negocio (no UTC)
     const byDate={};sales.forEach(s=>{const d=diaDe(s);if(d)byDate[d]=(byDate[d]||0)+(s.total||0);});
-    const profitByDate={}; sales.forEach(s=>{const d=diaDe(s); if(d){const c=s.cost!=null?s.cost:sumItemsCost(s.items); profitByDate[d]=(profitByDate[d]||0)+((s.total||0)-c);} });
     const expByDate={}; expenses.forEach(x=>{ if(x.date) expByDate[x.date]=(expByDate[x.date]||0)+(x.amount||0); });
     const expByCat={}; expenses.forEach(x=>{ const k=x.category||'Otros'; expByCat[k]=(expByCat[k]||0)+(x.amount||0); });
-    drawProfitChart(byDate, expByDate, profitByDate);
+    drawProfitChart(byDate, expByDate);
     drawExpenseCatChart('chartExpCat', expByCat, 'expCat');
     const bySeller={};sales.forEach(s=>{const k=s.sellerName||'–';bySeller[k]=(bySeller[k]||0)+(s.total||0);});
     const byProd={};
@@ -5037,6 +5219,44 @@ function pintarPermisosUI(){
   if(chk) chk.checked = S.permisos.altaProductos !== false;
   const fc = g('cfg_fondoCaja');
   if(fc && document.activeElement !== fc){ const f = fondoCajaConfig(); fc.value = f!=null ? f : ''; }
+  const nc = g('cfg_numCajas');
+  if(nc && document.activeElement !== nc) nc.value = numCajas();
+  pintarCajaBadge();
+  pintarCajaEquipo();
+  llenarFiltroCajas('histCajaFilter'); llenarFiltroCajas('shiftCajaFilter');
+}
+async function guardarNumCajas(){
+  if(!S.isAdmin) return;
+  const v = parseInt(g('cfg_numCajas').value, 10);
+  if(!Number.isFinite(v) || v < 1 || v > 20){ showToast('Escribe un número de cajas entre 1 y 20','error'); return; }
+  try{
+    await db.collection('config').doc('permisos').set({numCajas:v}, {merge:true});
+    showToast(v === 1 ? 'Una sola caja: no se pedirá número de máquina' : v + ' cajas. Al hacer su conteo, cada vendedor elegirá su máquina ✅','success');
+  }catch(e){ showToast('Error: '+e.message,'error'); }
+}
+/* Opciones «Todas las cajas / Caja 1 / Caja 2…» de un filtro */
+function llenarFiltroCajas(id){
+  const sel = g(id); if(!sel) return;
+  const n = numCajas(), actual = sel.value;
+  sel.classList.toggle('hidden', n <= 1);
+  sel.innerHTML = '<option value="">Todas las cajas</option>' + Array.from({length:n},(_,i)=>`<option value="${i+1}">Caja ${i+1}</option>`).join('');
+  if(actual && +actual <= n) sel.value = actual;
+}
+/* Hardware: qué número de caja es esta computadora (para el dueño, que cobra sin turno) */
+function pintarCajaEquipo(){
+  const box = g('hwCajaRow'), sel = g('hwCajaSel'); if(!box || !sel) return;
+  const n = numCajas();
+  box.classList.toggle('hidden', n <= 1);
+  if(n <= 1) return;
+  const actual = cajaDeEquipo();
+  sel.innerHTML = (actual ? '' : '<option value="">Sin número</option>') + Array.from({length:n},(_,i)=>`<option value="${i+1}">Caja ${i+1}</option>`).join('');
+  if(actual) sel.value = String(Math.min(actual, n));
+  sel.disabled = !!(S.currentShift && S.currentShift.caja);
+  g('hwCajaNota').textContent = sel.disabled ? 'Tiene un turno abierto en la Caja ' + S.currentShift.caja + '; se cambia al hacer el siguiente conteo.' : 'Los vendedores la eligen al hacer su conteo.';
+}
+function cambiarCajaEquipo(v){
+  const n = parseInt(v, 10); if(!n) return;
+  guardarCajaEquipo(n); showToast('Esta computadora es la Caja ' + n,'success');
 }
 async function guardarFondoCaja(){
   if(!S.isAdmin) return;
@@ -5147,9 +5367,7 @@ async function loadSellers(){
     const snap=await db.collection('users').where('role','in',['seller','vendedor']).get();
     S.allSellers=snap.docs.map(d=>({uid:d.id,...d.data()}));
     renderSellers();
-    const sel=g('histSellerFilter');
-    sel.innerHTML='<option value="">Todos los vendedores</option>';
-    S.allSellers.forEach(s=>sel.innerHTML+=`<option value="${s.uid}">${esc(s.name)}</option>`);
+    S._usuariosFiltro = null; llenarFiltrosVendedor();
   }catch(e){ g('sellersGrid').innerHTML='<div class="col-span-3 py-10 text-center text-red-400">Error: '+e.message+'</div>'; }
 }
 function renderSellers(){
@@ -5241,19 +5459,68 @@ async function toggleSeller(uid,active){
 }
 
 /* ── HISTORY ── */
+/* ── Filtro por vendedor (Historial y Métricas) ──
+   Lista TODOS los usuarios del negocio (vendedores y dueño), aunque no se
+   haya abierto antes la pestaña Vendedores. */
+async function llenarFiltrosVendedor(){
+  if(!S._usuariosFiltro){
+    try{
+      const snap = await db.collection('users').get();
+      S._usuariosFiltro = snap.docs.map(d=>({uid:d.id, ...d.data()}))
+        .filter(u=>u.active!==false || u.role==='owner')
+        .map(u=>({uid:u.uid||u.id||u.uid, name:limpiarNombre(u.name)||u.email||'Sin nombre', owner:u.role==='owner'}))
+        .sort((a,b)=>(b.owner-a.owner) || a.name.localeCompare(b.name,'es'));
+    }catch(e){ console.warn('Vendedores para el filtro:', e.message); S._usuariosFiltro = []; }
+  }
+  ['histSellerFilter','metricsSellerFilter'].forEach(id=>{
+    const sel = g(id); if(!sel) return;
+    const actual = sel.value;
+    sel.innerHTML = '<option value="">Todos los vendedores</option>' +
+      S._usuariosFiltro.map(u=>`<option value="${esc(u.uid)}">${esc(u.name)}${u.owner?' (dueño)':''}</option>`).join('');
+    if(actual) sel.value = actual;
+  });
+}
+
 async function loadHistory(){
   const tbody=g('histTableBody');
   tbody.innerHTML='<tr><td colspan="5" class="py-10 text-center text-slate-400"><i class="fa-solid fa-spinner fa-spin mr-2"></i>Cargando…</td></tr>';
+  if(!S._usuariosFiltro) llenarFiltrosVendedor();
+  llenarFiltroCajas('histCajaFilter');
   const sellerId=g('histSellerFilter').value, startD=g('histStart').value, endD=g('histEnd').value;
   try{
-    let q=sellerId?db.collection('sales').where('sellerId','==',sellerId):db.collection('sales').orderBy('timestamp','desc');
-    const snap=await q.limit(200).get();
-    let sales=snap.docs.map(d=>({id:d.id,...d.data()}));
-    /* Días completos en la zona del negocio (no en la de la computadora) */
-    if(startD){const s=inicioFechaNegocio(startD);sales=sales.filter(x=>x.timestamp?.toDate?.()>=s);}
-    if(endD){const e=new Date(inicioFechaNegocio(endD).getTime()+864e5-1);sales=sales.filter(x=>x.timestamp?.toDate?.()<=e);}
+    /* Con fechas: se piden las ventas de esos días (todas). Sin fechas: las
+       más recientes. El vendedor se filtra en la consulta si hay índice; si
+       no, se piden más ventas recientes y se filtran aquí. */
+    const desde = startD ? inicioFechaNegocio(startD) : null;
+    const hasta = endD ? new Date(inicioFechaNegocio(endD).getTime()+864e5-1) : null;
+    let sales;
+    if(desde || hasta){
+      let q = db.collection('sales');
+      if(desde) q = q.where('timestamp','>=',FS.Timestamp.fromDate(desde));
+      if(hasta) q = q.where('timestamp','<=',FS.Timestamp.fromDate(hasta));
+      const snap = await q.orderBy('timestamp','desc').limit(3000).get();
+      sales = snap.docs.map(d=>({id:d.id,...d.data()}));
+    } else if(sellerId){
+      try{
+        const snap = await db.collection('sales').where('sellerId','==',sellerId).orderBy('timestamp','desc').limit(300).get();
+        sales = snap.docs.map(d=>({id:d.id,...d.data()}));
+      }catch(e){
+        /* Falta el índice sellerId+timestamp (ver firestore.indexes.json) */
+        console.warn('Historial por vendedor sin índice; se filtra aquí:', e.message);
+        const snap = await db.collection('sales').orderBy('timestamp','desc').limit(1000).get();
+        sales = snap.docs.map(d=>({id:d.id,...d.data()}));
+      }
+    } else {
+      const snap = await db.collection('sales').orderBy('timestamp','desc').limit(200).get();
+      sales = snap.docs.map(d=>({id:d.id,...d.data()}));
+    }
+    if(sellerId) sales=sales.filter(x=>x.sellerId===sellerId);
+    if(desde) sales=sales.filter(x=>x.timestamp?.toDate?.()>=desde);
+    if(hasta) sales=sales.filter(x=>x.timestamp?.toDate?.()<=hasta);
     const branchFilter=g('histBranchFilter').value;
     if(branchFilter) sales=sales.filter(x=>x.branchId===branchFilter);
+    const cajaFilter=g('histCajaFilter')?.value||'';
+    if(cajaFilter) sales=sales.filter(x=>String(x.caja||'')===cajaFilter);
     if(!g('histShowVoided').checked) sales=sales.filter(x=>!x.voided);
     sales.sort((a,b)=>(b.timestamp?.toMillis?.()??0)-(a.timestamp?.toMillis?.()??0));
     S.histSales=sales;
@@ -5265,8 +5532,8 @@ async function loadHistory(){
       const esDev = !!s.devolucion && !(s.items||[]).some(i=>!i.isCredit);
       const esCambio = !!s.devolucion && !esDev;
       const conDev = !s.devolucion && (s.montoDevuelto||0) > 0;
-      const methodLabel = esDev ? '↩️ Devolución' : s.payMethod==='cash'?'💵 Efectivo':s.payMethod==='card'?'💳 Tarjeta':'🔀 Mixto';
-      const methodCls = esDev ? 'bg-red-100 text-red-700' : s.payMethod==='cash'?'bg-emerald-100 text-emerald-700':s.payMethod==='card'?'bg-blue-100 text-blue-700':'bg-violet-100 text-violet-700';
+      const methodLabel = esDev ? '↩️ Devolución' : esTerminalAzul(s) ? '🔵 '+etiquetaMetodo(s) : s.payMethod==='cash'?'💵 Efectivo':s.payMethod==='card'?'💳 Tarjeta':'🔀 Mixto';
+      const methodCls = esDev ? 'bg-red-100 text-red-700' : esTerminalAzul(s) ? 'bg-sky-100 text-sky-800 font-semibold' : s.payMethod==='cash'?'bg-emerald-100 text-emerald-700':s.payMethod==='card'?'bg-blue-100 text-blue-700':'bg-violet-100 text-violet-700';
       const etiqueta = esDev ? ' <span class="text-[10px] font-bold px-1.5 py-0.5 rounded-full ml-1 bg-red-600 text-white">DEVOLUCIÓN</span>'
                      : esCambio ? ' <span class="text-[10px] font-bold px-1.5 py-0.5 rounded-full ml-1 bg-orange-500 text-white">CAMBIO</span>'
                      : conDev ? ` <span class="text-[10px] font-semibold px-1.5 py-0.5 rounded-full ml-1 bg-red-50 text-red-600 border border-red-200">Devuelto ${fmt(s.montoDevuelto)}</span>` : '';
@@ -5274,7 +5541,7 @@ async function loadHistory(){
       const totalCls = (s.total||0) < 0 ? 'text-red-600' : esCambio ? 'text-orange-600' : 'text-indigo-700';
       return`<tr class="${fila} transition ${s.voided?'opacity-50':''}">
         <td class="px-3 sm:px-4 py-3 text-xs text-slate-600 whitespace-nowrap">${ds}${s.voided?' <span class="badge-low text-[10px] px-1.5 py-0.5 rounded-full ml-1">Anulada</span>':''}${etiqueta}</td>
-        <td class="px-3 sm:px-4 py-3 text-xs sm:text-sm text-slate-800 hidden sm:table-cell">${esc(s.sellerName||'–')}</td>
+        <td class="px-3 sm:px-4 py-3 text-xs sm:text-sm text-slate-800 hidden sm:table-cell">${esc(s.sellerName||'–')}${s.caja&&hayVariasCajas()?`<span class="block text-[11px] font-bold text-indigo-600">${etiquetaCaja(s.caja)}</span>`:''}</td>
         <td class="px-3 sm:px-4 py-3 text-right font-bold ${totalCls} text-xs sm:text-sm ${s.voided?'line-through':''}">${fmt(s.total)}</td>
         <td class="px-3 sm:px-4 py-3 text-center hidden md:table-cell">
           <span class="text-xs px-2 py-0.5 rounded-full ${methodCls}">${methodLabel}</span>
@@ -5292,13 +5559,13 @@ async function showSaleDetail(id){
     const s={id:doc.id,...doc.data()};
     _curSaleDetail=s;
     const ds=s.timestamp?.toDate?.() ? fmtHoraNegocio(s.timestamp.toDate(),{}) : '–';
-    const methodLabel = s.payMethod==='cash'?'💵 Efectivo':s.payMethod==='card'?'💳 Tarjeta':'🔀 Mixto';
+    const methodLabel = esTerminalAzul(s) ? '🔵 '+etiquetaMetodo(s) : s.payMethod==='cash'?'💵 Efectivo':s.payMethod==='card'?'💳 Tarjeta':'🔀 Mixto';
     g('saleDetailContent').innerHTML=`
       ${s.voided?`<div class="bg-red-50 border border-red-200 text-red-600 text-xs rounded-lg px-3 py-2 mb-3"><i class="fa-solid fa-ban mr-1"></i>Venta anulada${s.voidReason?': '+esc(s.voidReason):''}</div>`:''}
       ${(s.stockShortages||[]).length?`<div class="bg-amber-50 border border-amber-200 text-amber-800 text-xs rounded-lg px-3 py-2 mb-3"><i class="fa-solid fa-triangle-exclamation mr-1"></i>Se vendió más de lo que había en inventario: ${s.stockShortages.map(x=>esc(x.name)+' (faltaron '+round3(x.requested-x.available)+')').join(', ')}. El stock se dejó en 0.</div>`:''}
       <div class="grid grid-cols-2 gap-3 text-sm mb-4">
         <div><p class="text-slate-400 text-xs">Fecha</p><p class="font-semibold text-sm">${ds}</p></div>
-        <div><p class="text-slate-400 text-xs">Vendedor</p><p class="font-semibold text-sm">${esc(s.sellerName||'–')}</p></div>
+        <div><p class="text-slate-400 text-xs">Vendedor</p><p class="font-semibold text-sm">${esc(s.sellerName||'–')}${s.caja&&hayVariasCajas()?' · '+etiquetaCaja(s.caja):''}</p></div>
         <div><p class="text-slate-400 text-xs">Método de pago</p><p class="font-semibold text-sm">${methodLabel}</p></div>
         ${s.payMethod==='cash'?`<div><p class="text-slate-400 text-xs">Cambio</p><p class="font-semibold text-sm">${fmt(s.change||0)}</p></div>`:''}
       </div>
@@ -5360,6 +5627,15 @@ async function voidSale(){
       db.collection('products').doc(r.barcode).update({salesCount:FS.FieldValue.increment(-r.qty)}).catch(()=>{});
     });
     if(_curSaleDetail.devolucion && typeof revertirDevueltos==='function') revertirDevueltos(_curSaleDetail);
+    /* Si la venta llevaba recargas que bajaron el saldo, el saldo regresa */
+    if(_curSaleDetail.recargaDescontada > 0){
+      const r = _curSaleDetail.recargaDescontada;
+      db.collection('config').doc('recargas').set({saldo: FS.FieldValue.increment(r)}, {merge:true}).catch(()=>{});
+      db.collection('rechargeMoves').doc('anulada_'+_curSaleDetail.id).set({
+        tipo:'anulada', monto:r, saleId:_curSaleDetail.id, nota:reason.slice(0,120),
+        por: nombreCajeroActual() || S.user?.email || '', ts: FS.Timestamp.fromDate(ahoraSeguro())
+      }).catch(()=>{});
+    }
     showToast('Venta anulada, stock repuesto ✅','success');
     hideSaleDetail(); loadHistory(); loadMetrics(document.querySelector('.pbtn.on')?.dataset.period||'day');
   }catch(e){ showToast('Error al anular: '+e.message,'error'); }
@@ -5367,9 +5643,8 @@ async function voidSale(){
 
 function exportCSV(){
   if(!S.histSales.length){showToast('Carga el historial primero','warning');return;}
-  const h=['ID','Fecha','Vendedor','Subtotal','Descuento','Total','Método','Estado','Items'];
-  const methodName = m => m==='cash'?'Efectivo':m==='card'?'Tarjeta':'Mixto';
-  const rows=S.histSales.map(s=>[s.id,(s.timestamp?.toDate?.() ? fmtHoraNegocio(s.timestamp.toDate(),{}) : ''),s.sellerName||'',s.subtotal??s.total??0,s.discountAmt||0,s.total||0,methodName(s.payMethod),s.voided?'Anulada':s.devolucion?((s.items||[]).some(i=>!i.isCredit)?'Cambio':'Devolución'):'Válida',(s.items||[]).map(i=>`${i.name}(x${i.quantity})`).join('; ')]);
+  const h=['ID','Fecha','Vendedor','Caja','Subtotal','Descuento','Total','Método','Estado','Items'];
+  const rows=S.histSales.map(s=>[s.id,(s.timestamp?.toDate?.() ? fmtHoraNegocio(s.timestamp.toDate(),{}) : ''),s.sellerName||'',s.caja||'',s.subtotal??s.total??0,s.discountAmt||0,s.total||0,etiquetaMetodo(s),s.voided?'Anulada':s.devolucion?((s.items||[]).some(i=>!i.isCredit)?'Cambio':'Devolución'):'Válida',(s.items||[]).map(i=>`${i.name}(x${i.quantity})`).join('; ')]);
   const csv=[h,...rows].map(r=>r.map(v=>`"${String(v).replace(/"/g,'""')}"`).join(',')).join('\n');
   const a=document.createElement('a'); a.href=URL.createObjectURL(new Blob(['\uFEFF'+csv],{type:'text/csv;charset=utf-8'}));
   a.download='ventas_'+localDateStr()+'.csv'; a.click();
@@ -5768,7 +6043,13 @@ async function guardarHorario(){
 const msDe = (ts, iso) => (ts && ts.toMillis) ? ts.toMillis() : (iso ? Date.parse(iso) : 0) || 0;
 function cambioDeTurno(s){
   const t = x => msDe(x.openAt, x.openISO);
-  const antes = (S.shiftsCache || []).filter(x => x.id !== s.id && (x.branchId||null) === (s.branchId||null) && t(x) < t(s));
+  let antes = (S.shiftsCache || []).filter(x => x.id !== s.id && (x.branchId||null) === (s.branchId||null) && t(x) < t(s));
+  /* Con varias cajas, cada máquina tiene su propio dinero: se compara contra
+     el turno anterior de la MISMA caja (cortes viejos sin número cuentan para todas). */
+  if(s.caja){
+    const misma = antes.filter(x => x.caja === s.caja);
+    antes = misma.length ? misma : antes.filter(x => !x.caja);
+  }
   if(!antes.length) return null;
   const prev = antes.reduce((a,b) => t(b) > t(a) ? b : a);
   /* Lo que el turno anterior DEJÓ en la caja = su fondo (lo demás se retiró).
@@ -5869,6 +6150,7 @@ function updateShiftIndicator(){
   if(!dot) return;
   if(S.currentShift){ dot.className='shift-dot bg-emerald-400 animate-pulse'; if(label) label.textContent='Turno abierto'; }
   else { dot.className='shift-dot bg-gray-300'; if(label) label.textContent='Turno'; }
+  pintarCajaBadge();
 }
 function shiftExpectedCash(s){
   if(!s) return 0;
@@ -5891,6 +6173,9 @@ function openShiftModal(opts){
     const n = S.currentShift.salesCount||0;
     g('shiftSalesCountEl').textContent = n + ' venta' + (n===1?'':'s');
   }
+  /* ¿En qué máquina? Al abrir se elige siempre; al cerrar viene la del turno */
+  S.cajaElegida = S.currentShift ? (S.currentShift.caja || null) : null;
+  pintarCajaTurno();
   if(S.currentShift){
     g('shiftOpenArea').classList.add('hidden'); g('shiftCloseArea').classList.remove('hidden');
     g('shiftOpenAmtEl').textContent=fmt(S.currentShift.openingCash||0);
@@ -5909,6 +6194,31 @@ function openShiftModal(opts){
   }
   g('shiftModal').classList.remove('hidden');
 }
+function pintarCajaTurno(){
+  const area = g('shiftCajaArea'); if(!area) return;
+  const n = numCajas();
+  area.classList.toggle('hidden', n <= 1);
+  if(n <= 1) return;
+  const on  = 'border-2 border-indigo-600 bg-indigo-600 text-white rounded-xl py-2.5 text-sm font-black min-h-[48px]';
+  const off = 'border-2 border-slate-200 bg-white text-slate-600 hover:border-indigo-300 rounded-xl py-2.5 text-sm font-bold min-h-[48px]';
+  g('shiftCajaBtns').innerHTML = Array.from({length:n}, (_, i) => i + 1).map(k =>
+    `<button type="button" onclick="elegirCajaTurno(${k})" class="${S.cajaElegida === k ? on : off}">Caja ${k}</button>`).join('');
+  const prev = cajaDeEquipo();
+  const hint = g('shiftCajaHint');
+  hint.textContent = S.cajaElegida ? '' : (prev ? 'La última vez, esta computadora fue la Caja ' + prev + '.' : 'Toca el número de la máquina donde vas a cobrar.');
+  hint.classList.toggle('hidden', !hint.textContent);
+}
+function elegirCajaTurno(k){ S.cajaElegida = k; pintarCajaTurno(); }
+function cajaDelConteo(){
+  if(!hayVariasCajas()) return 1;
+  if(!S.cajaElegida){
+    showToast('Elige en qué máquina estás cobrando (Caja 1, Caja 2…)','warning');
+    g('shiftCajaArea')?.scrollIntoView({block:'center', behavior:'smooth'});
+    return null;
+  }
+  return S.cajaElegida;
+}
+
 /* Suma del conteo por billetes y monedas */
 function calcDenom(pre, destino){
   let total = 0;
@@ -5950,13 +6260,16 @@ async function openShift(){
   const rawAmt = g('shiftOpenInput').value;
   if(rawAmt===''){ showToast('Escribe cuánto dinero hay en la caja (si no hay nada, pon 0)','warning'); g('shiftOpenInput').focus(); return; }
   const amt=parseFloat(rawAmt)||0;
+  const caja = cajaDelConteo(); if(!caja) return;
+  guardarCajaEquipo(caja);
   const id=newLocalId();
   const now=ahoraSeguro();   // hora del servidor (no la de Windows)
   const data={
     sellerId:S.user.uid, sellerName:S.user.displayName||S.user.email,
     storeName: nombreNegocio(),
     branchId:S.userBranchId||null, branchName:S.userBranchName||null,
-    openingCash:amt, cashSales:0, cardSales:0, totalSales:0, salesCount:0, cashOut:0,
+    openingCash:amt, cashSales:0, cardSales:0, azulSales:0, totalSales:0, salesCount:0, cashOut:0,
+    caja,
     status:'open', openISO:now.toISOString(), date:localDateStr(now),
     relojPCdesfaseMs: Math.round(desfaseReloj())
   };
@@ -5964,7 +6277,7 @@ async function openShift(){
   outboxPush({id:'shiftopen_'+id, type:'shiftOpen', tsISO:now.toISOString(), tries:0,
     payload:{shiftId:id, ...data}, label:`Apertura de turno ${fmt(amt)}`});
   saveLocalShift(); hideShiftModal();
-  showToast(S.isAdmin ? 'Turno abierto con '+fmt(amt) : 'Conteo registrado. ¡Ya puedes cobrar!','success');
+  showToast((S.isAdmin ? 'Turno abierto con '+fmt(amt) : 'Conteo registrado. ¡Ya puedes cobrar!') + (hayVariasCajas() ? ' · Caja '+caja : ''),'success');
   if(isOnline()) flushOutbox();
   /* Si estaba cobrando cuando se le pidió contar, seguimos con el cobro */
   if(S._cobroPendiente){ const m=S._cobroPendiente; S._cobroPendiente=null; setTimeout(()=>cobrar(m), 250); }
@@ -5980,7 +6293,8 @@ async function closeShift(){
   const fondoDejado = Math.round((parseFloat(fondoRaw)||0)*100)/100;
   if(fondoDejado < 0 || fondoDejado > counted + 0.001){ showToast('El fondo no puede ser mayor a lo que contaste','error'); g('shiftFondoInput').focus(); return; }
   const retiro = Math.round((counted - fondoDejado)*100)/100;
-  const ok=await confirmAction({title:'¿Cerrar turno?',
+  const caja = cajaDelConteo(); if(!caja) return;
+  const ok=await confirmAction({title:'¿Cerrar turno' + (hayVariasCajas() ? ' de la Caja '+caja : '') + '?',
     msg: (S.isAdmin ? 'Se registrará el corte de caja con la diferencia calculada.' : 'Se registrará tu conteo: '+fmt(counted)+'. El administrador revisará el corte.')
        + '\n\nRetiras ' + fmt(retiro) + ' y dejas ' + fmt(fondoDejado) + ' de fondo para el siguiente turno.',
     okLabel:'Cerrar turno', icon:'🗄️'});
@@ -5990,10 +6304,13 @@ async function closeShift(){
     openingCash:S.currentShift.openingCash||0,
     cashSales:S.currentShift.cashSales||0,
     cardSales:S.currentShift.cardSales||0,
+    azulSales:S.currentShift.azulSales||0,
     totalSales:S.currentShift.totalSales||0,
     salesCount:S.currentShift.salesCount||0,
     cashOut:S.currentShift.cashOut||0,
+    caja,
   };
+  guardarCajaEquipo(caja);
   outboxPush({id:'shiftclose_'+S.currentShift.id, type:'shiftClose', tsISO:now.toISOString(), tries:0,
     payload:{shiftId:S.currentShift.id, countedCash:counted, expectedCash:expected,
              difference:counted-expected, closeISO:now.toISOString(), snapshot,
@@ -6018,6 +6335,7 @@ async function loadShiftsAdmin(){
       const names=[...new Set(S.shiftsCache.map(s=>s.sellerName).filter(Boolean))];
       sel.innerHTML='<option value="">Todos los vendedores</option>'+names.map(n=>`<option value="${esc(n)}">${esc(n)}</option>`).join('');
     }
+    llenarFiltroCajas('shiftCajaFilter');
     renderShiftsTable();
   }catch(e){
     tbody.innerHTML='<tr><td colspan="8" class="text-center py-10 text-red-400">Error: '+esc(e.message)+'<br><span class="text-xs text-slate-400">Verifica los permisos de la colección "shifts" en tus reglas de Firestore.</span></td></tr>';
@@ -6028,15 +6346,17 @@ function renderShiftsTable(){
   const who=g('shiftSellerFilter')?.value||'';
   const st=g('shiftStatusFilter')?.value||'';
   let list=S.shiftsCache;
+  const cj=g('shiftCajaFilter')?.value||'';
   if(who) list=list.filter(s=>s.sellerName===who);
   if(st) list=list.filter(s=>(s.status||'closed')===st);
+  if(cj) list=list.filter(s=>String(s.caja||'')===cj);
   if(!list.length){tbody.innerHTML='<tr><td colspan="8" class="text-center py-10 text-slate-400">Sin cortes registrados</td></tr>';return;}
   tbody.innerHTML=list.map(s=>{
     const open=tsLabel(s.openAt, s.openISO);
     const close=s.closeAt||s.closeISO?tsLabel(s.closeAt, s.closeISO):'—';
     const diff=s.difference;
     return `<tr class="hover:bg-slate-50 transition">
-      <td class="r1c1 px-3 sm:px-4 py-3 text-sm font-semibold text-slate-800 max-w-[160px] break-anywhere">${esc(s.sellerName||'–')}</td>
+      <td class="r1c1 px-3 sm:px-4 py-3 text-sm font-semibold text-slate-800 max-w-[160px] break-anywhere">${esc(s.sellerName||'–')}${(s.folio||(s.caja&&hayVariasCajas()))?`<span class="block text-[11px] font-bold text-indigo-600">${[s.folio?'Corte #'+s.folio:'', s.caja&&hayVariasCajas()?etiquetaCaja(s.caja):''].filter(Boolean).join(' · ')}</span>`:''}</td>
       <td class="r2c1 px-3 sm:px-4 py-3 text-xs text-slate-600 whitespace-nowrap" data-l="Abrió">${open}</td>
       <td class="px-3 sm:px-4 py-3 text-xs text-slate-600 whitespace-nowrap hidden sm:table-cell">${close}</td>
       <td class="r3c1 px-3 sm:px-4 py-3 text-left sm:text-right text-xs sm:text-sm" data-l="Contó al abrir">${fmt(s.openingCash||0)}${(()=>{ const c=cambioDeTurno(s); return (c&&c.diff!=null&&Math.abs(c.diff)>=0.01)?`<span class="block text-[10px] font-bold ${c.diff<0?'text-red-500':'text-blue-600'}">cambio de turno ${c.diff>0?'+':''}${fmt(c.diff)}</span>`:''; })()}</td>
@@ -6072,14 +6392,14 @@ async function showShiftDetail(id){
     const snap=await qe.get();
     exps=snap.docs.map(d=>d.data());
   }catch(e){ console.warn(e.message); }
-  const cogs=sales.reduce((a,x)=>a+(x.cost!=null?x.cost:sumItemsCost(x.items)),0);
-  const gross=(s.totalSales||0)-cogs;
   const expTotal=exps.reduce((a,x)=>a+(x.amount||0),0);
-  _lastCorte = {s, sales, exps, cogs, gross, expTotal};
+  _lastCorte = {s, sales, exps, expTotal};
   const row=(l,v,cls='')=>`<div class="flex justify-between gap-3 py-1 min-w-0"><span class="text-slate-500 min-w-0 break-anywhere">${l}</span><span class="font-semibold shrink-0 num ${cls}">${v}</span></div>`;
   box.innerHTML=`
     <div class="bg-slate-50 rounded-xl p-3 text-sm mb-3">
+      ${s.folio?row('Folio', 'Corte #'+s.folio,'text-indigo-700'):''}
       ${row('Vendedor', esc(s.sellerName||'–'))}
+      ${s.caja && hayVariasCajas()?row('Máquina', etiquetaCaja(s.caja),'text-indigo-700'):''}
       ${row('Sucursal', esc(s.branchName||'—'))}
       ${(()=>{ const d = s.relojPCdesfaseCierreMs ?? s.relojPCdesfaseMs; if(d==null || Math.abs(d) < 5*60000) return '';
         const h = Math.round(Math.abs(d)/36e5*10)/10;
@@ -6112,11 +6432,9 @@ async function showShiftDetail(id){
       ${row('Tickets', s.salesCount||sales.length||0)}
       ${row('Total vendido', fmt(s.totalSales||0))}
       ${row('Con tarjeta', fmt(s.cardSales||0))}
-      ${row('Costo de mercancía', '-'+fmt(cogs),'text-slate-500')}
-      ${row('Utilidad bruta', fmt(gross),'text-teal-600')}
+      ${(()=>{ const az=azulDelCorte(s, sales);
+        return az ? row('&nbsp;&nbsp;· Terminal azul', fmt(az),'text-sky-600') + row('&nbsp;&nbsp;· Terminal Mercado Pago', fmt((s.cardSales||0)-az)) : ''; })()}
       ${row('Gastos del turno', '-'+fmt(expTotal),'text-red-500')}
-      <div class="border-t border-dashed border-slate-200 my-1"></div>
-      ${row('Ganancia neta', fmt(gross-expTotal), (gross-expTotal)>=0?'text-emerald-700':'text-red-600')}
     </div>
     ${exps.length?`<p class="text-xs font-bold text-slate-400 uppercase tracking-wide mb-1">Salidas registradas</p>
     <div class="space-y-1 mb-3">${exps.map(e=>`<div class="flex justify-between text-xs bg-red-50 border border-red-100 rounded-lg px-3 py-2">
@@ -6131,6 +6449,8 @@ function corteLines(c){
   L.push({t:'center', k:'store', text:sinLinks(s.storeName||nombreNegocio()).toUpperCase()});
   if(s.branchName) L.push({t:'center', k:'meta', text:sinLinks(s.branchName)});
   L.push({t:'center', k:'tag', text:'CORTE DE CAJA'});
+  const idCorte = [s.folio ? 'Corte #'+s.folio : '', s.caja && hayVariasCajas() ? etiquetaCaja(s.caja) : ''].filter(Boolean).join(' · ');
+  if(idCorte) L.push({t:'center', k:'meta', text:idCorte});
   const cajero = limpiarNombre(s.sellerName);
   if(cajero) L.push({t:'center', k:'meta', text:'Cajero: '+cajero});
   L.push({t:'hr'});
@@ -6149,6 +6469,8 @@ function corteLines(c){
   L.push({t:'row', l:'Tickets', r:String(s.salesCount||c.sales.length||0)});
   L.push({t:'row', l:'Total vendido', r:fmt(s.totalSales||0)});
   L.push({t:'row', l:'Con tarjeta', r:fmt(s.cardSales||0)});
+  { const az = azulDelCorte(s, c.sales);
+    if(az) { L.push({t:'row', l:'  Terminal azul', r:fmt(az)}); L.push({t:'row', l:'  Terminal MP', r:fmt((s.cardSales||0)-az)}); } }
   if(s.devoluciones) L.push({t:'row', l:'Devoluciones (ya restadas)', r:'-'+fmt(s.devoluciones)});
   if(c.exps.length){
     L.push({t:'hr'});
@@ -6159,6 +6481,11 @@ function corteLines(c){
   L.push({t:'center', k:'meta', text:'Impreso '+fechaTicket()});
   return L;
 }
+/* Lo cobrado en la terminal azul durante el turno (cortes viejos: se suma de sus ventas) */
+function azulDelCorte(s, sales){
+  if(s && s.azulSales != null) return Number(s.azulSales) || 0;
+  return (sales||[]).reduce((a,x)=>a+(esTerminalAzul(x)?montoTarjeta(x):0),0);
+}
 function printCorte(){
   if(!_lastCorte) return;
   const lines = corteLines(_lastCorte);
@@ -6167,8 +6494,8 @@ function printCorte(){
 function hideShiftDetail(){ g('shiftDetailModal')?.classList.add('hidden'); }
 function exportShiftsCSV(){
   if(!S.shiftsCache.length){ showToast('No hay cortes para exportar','warning'); return; }
-  const h=['Vendedor','Sucursal','Apertura','Cierre','Fondo inicial','Ventas efectivo','Ventas tarjeta','Total vendido','Salidas','Esperado','Contado','Diferencia','Estado'];
-  const rows=S.shiftsCache.map(s=>[s.sellerName||'',s.branchName||'',tsLabel(s.openAt,s.openISO),s.closeAt||s.closeISO?tsLabel(s.closeAt,s.closeISO):'',s.openingCash||0,s.cashSales||0,s.cardSales||0,s.totalSales||0,s.cashOut||0,s.expectedCash??'',s.countedCash??'',s.difference??'',s.status==='open'?'Abierto':'Cerrado']);
+  const h=['Folio','Caja','Vendedor','Sucursal','Apertura','Cierre','Fondo inicial','Ventas efectivo','Ventas tarjeta','Terminal azul','Total vendido','Salidas','Esperado','Contado','Diferencia','Estado'];
+  const rows=S.shiftsCache.map(s=>[s.folio||'',s.caja||'',s.sellerName||'',s.branchName||'',tsLabel(s.openAt,s.openISO),s.closeAt||s.closeISO?tsLabel(s.closeAt,s.closeISO):'',s.openingCash||0,s.cashSales||0,s.cardSales||0,s.azulSales||0,s.totalSales||0,s.cashOut||0,s.expectedCash??'',s.countedCash??'',s.difference??'',s.status==='open'?'Abierto':'Cerrado']);
   downloadCSV(h,rows,'cortes_de_caja');
 }
 
@@ -6413,7 +6740,33 @@ async function commitSaleWithStock(item){
       stockShortages: shortages
     }, {merge:true});
 
+    /* Recargas: el saldo con el proveedor baja en la MISMA transacción (una sola vez) */
+    if(item.recargaDelta){
+      tx.set(db.collection('config').doc('recargas'),
+        {saldo: FS.FieldValue.increment(item.recargaDelta), ultimaVentaAt: FS.FieldValue.serverTimestamp()}, {merge:true});
+      tx.set(db.collection('rechargeMoves').doc('venta_'+p.localId), {
+        tipo:'venta', monto:item.recargaDelta, saleId:p.localId,
+        detalle:(p.items||[]).filter(i=>i.isRecharge).map(i=>`${i.carrierName||''} $${i.price} · ${i.phone||''}`).join(', ').slice(0,200),
+        por:p.cashierName||p.sellerName||'', caja:p.caja||null,
+        ts: FS.Timestamp.fromDate(new Date(tsISO))
+      });
+    }
+
     return {already:false, shortages};
+  });
+}
+
+/* Folio consecutivo de corte. Se asigna al subir el cierre, en una
+   transacción: dos cajas que cierran al mismo tiempo nunca repiten número. */
+async function asignarFolioCorte(shiftId){
+  const sRef = db.collection('shifts').doc(shiftId);
+  const cRef = db.collection('config').doc('contadores');
+  return dbRoot.runTransaction(async tx => {
+    const [ss, cs] = await Promise.all([tx.get(sRef), tx.get(cRef)]);
+    if(!ss.exists || ss.data().folio) return;
+    const n = ((cs.exists && Number(cs.data().corte)) || 0) + 1;
+    tx.set(cRef, {corte:n}, {merge:true});
+    tx.update(sRef, {folio:n});
   });
 }
 
@@ -6443,6 +6796,7 @@ async function pushOutboxItem(item){
         cardSales: FS.FieldValue.increment(item.shiftUpdate.card||0),
         totalSales:FS.FieldValue.increment(item.shiftUpdate.total||0),
         salesCount:FS.FieldValue.increment(1),
+        ...(item.shiftUpdate.azul ? {azulSales: FS.FieldValue.increment(item.shiftUpdate.azul)} : {}),
         ...(item.shiftUpdate.devol ? {devoluciones: FS.FieldValue.increment(item.shiftUpdate.devol)} : {})
       }).catch(()=>{});
       outboxPatch(item.id,{shiftPending:false});
@@ -6471,6 +6825,8 @@ async function pushOutboxItem(item){
       closeAt: FS.Timestamp.fromDate(new Date(p.closeISO)),
       ...(p.snapshot||{})
     },{merge:true}));
+    /* Folio consecutivo del corte (Corte #1, #2…), una sola vez por turno */
+    await withTimeout(asignarFolioCorte(p.shiftId));
     return;
   }
 
@@ -6951,7 +7307,7 @@ function exportExpensesCSV(){
 }
 
 /* ── Gráficas de ganancias/gastos ── */
-function drawProfitChart(byDate, expByDate, profitByDate){
+function drawProfitChart(byDate, expByDate){
   const el=g('chartProfit'); if(!el) return;
   const labels=[...new Set([...Object.keys(byDate),...Object.keys(expByDate)])].sort();
   if(S.charts.profit) S.charts.profit.destroy();
@@ -6961,9 +7317,7 @@ function drawProfitChart(byDate, expByDate, profitByDate){
       labels:labels.map(l=>{const d=new Date(l+'T00:00:00');return d.toLocaleDateString('es-MX',{day:'2-digit',month:'short'});}),
       datasets:[
         {label:'Ingresos', data:labels.map(l=>byDate[l]||0), backgroundColor:'rgba(99,102,241,.75)', borderRadius:5},
-        {label:'Gastos',   data:labels.map(l=>expByDate[l]||0), backgroundColor:'rgba(239,68,68,.75)', borderRadius:5},
-        {label:'Ganancia neta', type:'line', data:labels.map(l=>(profitByDate[l]||0)-(expByDate[l]||0)),
-         borderColor:'#059669', backgroundColor:'rgba(5,150,105,.15)', tension:.35, fill:true, pointRadius:3}
+        {label:'Gastos',   data:labels.map(l=>expByDate[l]||0), backgroundColor:'rgba(239,68,68,.75)', borderRadius:5}
       ]
     },
     options: (()=>{ const o=baseChartOpts();
@@ -7059,7 +7413,7 @@ document.addEventListener('keydown',e=>{
   if(e.key==='Escape'){
     hideLoginModal(); closeScanModal(); hidePayModal(); hideProductModal(); hideSellerModal(); hideSaleDetail();
     hideDiscountModal(); hideParkedModal(); hideReceiptModal(); hideShiftModal(); hideHardwareModal(); hideStockAlerts();
-    hideBranchModal(); hideReassignBranchModal(); hideCarrierModal(); hideRechargeModal();
+    hideBranchModal(); hideReassignBranchModal(); hideCarrierModal(); hideRechargeModal(); hideRecSaldoModal();
     hideEntryModal(); hideExpenseModal(); hideShiftDetail(); hideSyncModal();
     hideBloqueo(); hideScheduleModal(); hideAccessModal();
     if(typeof hidePromoModal==='function') hidePromoModal();
@@ -7112,7 +7466,7 @@ document.addEventListener('keydown',e=>{
     const otraVentana = [...document.querySelectorAll('[id$="Modal"]')]
       .some(m => !m.classList.contains('hidden') && m.id!=='payModal' && m.id!=='receiptModal');
     if(adminAbierto || otraVentana) return;
-    const metodo = {F4:'cash', F2:'card', F3:'mixed'}[e.key];
+    const metodo = {F4:'cash', F2:'card', F3:'mixed', F6:'azul'}[e.key];
     if(metodo){ e.preventDefault(); if(!g('receiptModal').classList.contains('hidden')) hideReceiptModal(); cobrar(metodo); return; }
     if(e.key==='F1'){ e.preventDefault(); hidePayModal(); const si=g('searchInput'); si.focus(); si.select(); return; }
     if(e.key==='F8'){ e.preventDefault(); if(g('payModal').classList.contains('hidden')) clearCart(); return; }
